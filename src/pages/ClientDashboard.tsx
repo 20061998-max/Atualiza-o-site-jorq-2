@@ -1067,6 +1067,8 @@ export function ClientDashboard({
                 <FinanceTab
                   companyId={company.id}
                   userId={firebaseUser.uid}
+                  company={company}
+                  monthlyGoal={effectiveMonthlyGoal}
                   revenues={revenues}
                   expenses={expenses}
                   transactions={transactions}
@@ -1135,6 +1137,13 @@ export function ClientDashboard({
                   subscriptions={subscriptions}
                   payments={payments}
                   notifications={notifications}
+                  revenues={revenues}
+                  expenses={expenses}
+                  transactions={transactions}
+                  products={products}
+                  services={services}
+                  clients={clients}
+                  savedReports={savedReports}
                   onSubscriptionVerified={syncCompanyAccess}
                 />
               )}

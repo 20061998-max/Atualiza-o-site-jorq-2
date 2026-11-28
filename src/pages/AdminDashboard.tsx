@@ -13,6 +13,8 @@ import {
   CreditCard,
   Download,
   FileSearch,
+  FileText,
+  HardDrive,
   Lock,
   LogOut,
   Mail,
@@ -25,8 +27,10 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   Tag,
   Trash2,
+  Upload,
   Users,
   X,
 } from 'lucide-react';
@@ -67,6 +71,7 @@ import {
   adminUpdateCompanyStatus,
   adminUpdateSubscriptionStatus,
   createAuditLog,
+  importAdminPlatformBackupData,
   redeemCouponForSubscriptionClient,
   subscribeAdminCollection,
   type AuditLog,
@@ -79,7 +84,21 @@ import {
   type SystemSettings,
   type UserProfile,
 } from '../services/firestoreService';
-import { exportToCSV } from '../utils/export';
+import {
+  exportAdminBillingStatementPDF,
+  exportToCSV,
+  getMonthDateRange,
+  getWeekDateRange,
+  type WeeklyPreset,
+} from '../utils/export';
+import {
+  buildAdminPlatformBackupPayload,
+  downloadAdminPlatformBackupJSON,
+  MAX_BACKUP_FILE_BYTES,
+  parseAndSanitizeAdminPlatformBackup,
+  type AdminBackupCounts,
+  type AdminPlatformBackupPayload,
+} from '../utils/backup';
 import {
   addMonthsToDateIso,
   formatBRL,
@@ -259,6 +278,25 @@ export function AdminDashboard({
   const [mpEnv, setMpEnv] = useState<'sandbox' | 'production'>('sandbox');
   const [maintenanceMode, setMaintenanceMode] = useState(false);
   const [settingsMsg, setSettingsMsg] = useState('');
+
+  // Admin PDF statement & platform backup state
+  const { setLang } = useLanguage();
+  const [adminWeeklyPreset, setAdminWeeklyPreset] = useState<WeeklyPreset>('current_week');
+  const [adminStatementMonth, setAdminStatementMonth] = useState<string>(() =>
+    new Date().toISOString().slice(0, 7)
+  );
+  const [pendingAdminBackup, setPendingAdminBackup] = useState<{
+    filename: string;
+    payload: AdminPlatformBackupPayload;
+    counts: AdminBackupCounts;
+  } | null>(null);
+  const [restoreAdminSettings, setRestoreAdminSettings] = useState(true);
+  const [adminBackupBusy, setAdminBackupBusy] = useState(false);
+  const [adminBackupMsg, setAdminBackupMsg] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const adminBackupFileRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 30000);
@@ -1260,6 +1298,162 @@ export function AdminDashboard({
       details: `Ambiente MP: ${mpEnv} · Manutenção: ${maintenanceMode}`,
     });
     setSettingsMsg('Configurações gerais salvas e registradas na auditoria.');
+  };
+
+  const handleExportAdminStatementPDF = (kind: 'weekly' | 'monthly') => {
+    setAdminBackupMsg(null);
+    try {
+      const range =
+        kind === 'weekly'
+          ? getWeekDateRange(adminWeeklyPreset)
+          : getMonthDateRange(adminStatementMonth);
+
+      const filename = exportAdminBillingStatementPDF({
+        periodKind: kind,
+        periodLabel: range.label,
+        startDate: range.startDate,
+        endDate: range.endDate,
+        platformName,
+        adminEmail: firebaseUser.email || '',
+        mrr: metrics.mrr,
+        activeSubscriptionsCount: metrics.activeCount,
+        rows: unifiedPayments,
+      });
+
+      setAdminBackupMsg({
+        type: 'success',
+        text: `PDF "${filename}" gerado com o logotipo oficial do JORQ no topo.`,
+      });
+    } catch (err) {
+      setAdminBackupMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Erro ao gerar extrato administrativo em PDF.',
+      });
+    }
+  };
+
+  const handleDownloadAdminBackup = () => {
+    setAdminBackupMsg(null);
+    try {
+      const payload = buildAdminPlatformBackupPayload({
+        adminEmail: firebaseUser.email || '',
+        systemSettings: {
+          id: 'global',
+          platformName,
+          supportEmail,
+          mpEnvironment: mpEnv,
+          defaultCurrency: 'BRL',
+          maintenanceMode,
+        },
+        platformName,
+        supportEmail,
+        mpEnvironment: mpEnv,
+        maintenanceMode,
+        plans,
+        coupons,
+        companies,
+        subscriptions,
+        payments,
+      });
+      const filename = downloadAdminPlatformBackupJSON(payload);
+      setAdminBackupMsg({
+        type: 'success',
+        text: `Backup Admin "${filename}" baixado com ${plans.length} planos, ${coupons.length} cupons, ${companies.length} empresas e ${payments.length} pagamentos.`,
+      });
+    } catch (err) {
+      setAdminBackupMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Erro ao gerar backup administrativo.',
+      });
+    }
+  };
+
+  const handleAdminBackupFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (adminBackupFileRef.current) {
+      adminBackupFileRef.current.value = '';
+    }
+    if (!file) return;
+
+    setAdminBackupMsg(null);
+    setPendingAdminBackup(null);
+
+    if (file.size > MAX_BACKUP_FILE_BYTES) {
+      setAdminBackupMsg({
+        type: 'error',
+        text: 'O arquivo selecionado excede o limite de 5 MB.',
+      });
+      return;
+    }
+
+    try {
+      const text = await file.text();
+      const { payload, counts } = parseAndSanitizeAdminPlatformBackup(text);
+      setPendingAdminBackup({
+        filename: file.name,
+        payload,
+        counts,
+      });
+    } catch (err) {
+      setAdminBackupMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Erro ao ler o arquivo de backup.',
+      });
+    }
+  };
+
+  const handleConfirmAdminBackupRestore = async () => {
+    if (!pendingAdminBackup) return;
+    setAdminBackupBusy(true);
+    setAdminBackupMsg(null);
+
+    try {
+      const summary = await importAdminPlatformBackupData({
+        adminUid: firebaseUser.uid,
+        adminEmail: firebaseUser.email || '',
+        backup: pendingAdminBackup.payload,
+        existingPlans: plans,
+        existingCoupons: coupons,
+        restoreSystemSettings: restoreAdminSettings,
+      });
+
+      if (summary.settingsUpdated) {
+        const s = pendingAdminBackup.payload.systemSettings;
+        setPlatformName(s.platformName);
+        if (s.supportEmail) setSupportEmail(s.supportEmail);
+        setMpEnv(s.mpEnvironment);
+        setMaintenanceMode(s.maintenanceMode);
+      }
+
+      if (summary.appliedLanguage) {
+        setLang(summary.appliedLanguage);
+      }
+
+      await createAuditLog({
+        actorUid: firebaseUser.uid,
+        actorEmail: firebaseUser.email || '',
+        action: 'RESTORE_ADMIN_BACKUP',
+        targetCollection: 'system_settings',
+        details: `${summary.plansImported} planos e ${summary.couponsImported} cupons restaurados`,
+      });
+
+      const dupNote =
+        summary.skippedDuplicates > 0
+          ? ` (${summary.skippedDuplicates} itens já existentes foram ignorados)`
+          : '';
+      setAdminBackupMsg({
+        type: 'success',
+        text: `Restauração concluída: ${summary.plansImported} plano(s) e ${summary.couponsImported} cupom(ns) importado(s)${dupNote}.`,
+      });
+      setPendingAdminBackup(null);
+    } catch (err) {
+      setAdminBackupMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Erro ao restaurar backup administrativo.',
+      });
+    } finally {
+      setAdminBackupBusy(false);
+    }
   };
 
   const handleNotifyClientDue = async (row: {
@@ -2367,6 +2561,22 @@ export function AdminDashboard({
                       <RefreshCw className={`w-3.5 h-3.5 ${refreshingMp ? 'animate-spin' : ''}`} />
                       <span>Atualizar MP</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportAdminStatementPDF('weekly')}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#0F172A] rounded-lg hover:bg-slate-800 cursor-pointer"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Extrato Semanal PDF</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportAdminStatementPDF('monthly')}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#1E40AF] bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 cursor-pointer"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Extrato Mensal PDF</span>
+                    </button>
                   </div>
                 </div>
 
@@ -3299,6 +3509,167 @@ export function AdminDashboard({
                   </button>
                 </div>
               </form>
+
+              <div className="bg-white border border-slate-200 rounded-xl p-8 space-y-5">
+                <div className="flex items-start justify-between gap-4">
+                  <div className="flex items-start gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-blue-50 border border-blue-100 flex items-center justify-center shrink-0">
+                      <HardDrive className="w-5 h-5 text-[#1E40AF]" />
+                    </div>
+                    <div>
+                      <h3 className="font-display text-lg font-bold text-[#0F172A]">
+                        Extratos PDF e Backup da Plataforma (Troca de Aparelho)
+                      </h3>
+                      <p className="mt-1 text-xs text-slate-600 leading-relaxed">
+                        Baixe extratos semanais/mensais de faturamento com o logotipo do JORQ no topo, ou exporte/restaure planos, cupons e configurações gerais para outro aparelho ou conta sem perder seu setup.
+                      </p>
+                    </div>
+                  </div>
+                  <Smartphone className="w-5 h-5 text-slate-400 shrink-0 hidden sm:block" />
+                </div>
+
+                {adminBackupMsg && (
+                  <div
+                    className={`p-3.5 rounded-lg border text-xs leading-relaxed ${
+                      adminBackupMsg.type === 'success'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-red-50 border-red-200 text-red-800'
+                    }`}
+                  >
+                    {adminBackupMsg.text}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Extrato Admin Semanal
+                    </label>
+                    <select
+                      value={adminWeeklyPreset}
+                      onChange={(e) => setAdminWeeklyPreset(e.target.value as WeeklyPreset)}
+                      className="w-full px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg"
+                    >
+                      <option value="current_week">Semana Atual (Seg a Dom)</option>
+                      <option value="last_7_days">Últimos 7 dias</option>
+                      <option value="previous_week">Semana Anterior</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => handleExportAdminStatementPDF('weekly')}
+                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-[#0F172A] rounded-lg hover:bg-slate-800 cursor-pointer"
+                    >
+                      <FileText className="w-4 h-4" />
+                      <span>Baixar Extrato Admin Semanal (PDF)</span>
+                    </button>
+                  </div>
+
+                  <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Extrato Admin Mensal
+                    </label>
+                    <input
+                      type="month"
+                      value={adminStatementMonth}
+                      onChange={(e) => setAdminStatementMonth(e.target.value)}
+                      className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-lg"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleExportAdminStatementPDF('monthly')}
+                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-[#1E40AF] rounded-lg hover:bg-[#1E3A8A] cursor-pointer"
+                    >
+                      <FileText className="w-4 h-4" />
+                      <span>Baixar Extrato Admin Mensal (PDF)</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={handleDownloadAdminBackup}
+                    disabled={adminBackupBusy}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#1E40AF] rounded-lg hover:bg-[#1E3A8A] disabled:opacity-50 cursor-pointer"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Baixar Backup Admin Completo (.json)</span>
+                  </button>
+
+                  <label className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer">
+                    <Upload className="w-4 h-4" />
+                    <span>Restaurar Backup Admin (.json)</span>
+                    <input
+                      ref={adminBackupFileRef}
+                      type="file"
+                      accept="application/json,.json"
+                      onChange={handleAdminBackupFileSelected}
+                      disabled={adminBackupBusy}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+
+                {pendingAdminBackup && (
+                  <div className="p-5 bg-blue-50/70 border border-blue-200 rounded-xl space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-semibold text-[#1E40AF]">
+                          Backup administrativo validado pronto para restauração
+                        </p>
+                        <p className="text-sm font-bold text-slate-900 mt-0.5">
+                          {pendingAdminBackup.payload.systemSettings.platformName} ·{' '}
+                          {pendingAdminBackup.filename}
+                        </p>
+                        <p className="text-xs text-slate-600 mt-0.5">
+                          Exportado em {formatDateTimeBR(pendingAdminBackup.payload.exportedAt, 'pt')}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="text-xs text-slate-700 bg-white border border-blue-100 rounded-lg p-3 grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      <span>Planos: {pendingAdminBackup.counts.plans}</span>
+                      <span>Cupons: {pendingAdminBackup.counts.coupons}</span>
+                      <span>Empresas (arquivo): {pendingAdminBackup.counts.companies}</span>
+                      <span>Pagamentos (arquivo): {pendingAdminBackup.counts.payments}</span>
+                    </div>
+
+                    <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={restoreAdminSettings}
+                        onChange={(e) => setRestoreAdminSettings(e.target.checked)}
+                        className="rounded border-slate-300"
+                      />
+                      <span>
+                        Restaurar também as configurações gerais (nome da plataforma, e-mail de suporte e ambiente MP)
+                      </span>
+                    </label>
+
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        disabled={adminBackupBusy}
+                        onClick={handleConfirmAdminBackupRestore}
+                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#16A34A] rounded-lg hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>
+                          {adminBackupBusy ? 'Restaurando...' : 'Confirmar Restauração Admin'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={adminBackupBusy}
+                        onClick={() => setPendingAdminBackup(null)}
+                        className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
 
               <div className="bg-white border border-slate-200 rounded-xl p-8 space-y-4">
                 <div>
