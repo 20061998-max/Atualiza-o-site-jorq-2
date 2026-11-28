@@ -202,10 +202,14 @@ export function SubscriptionSettingsTab({
     [company.id, userId]
   );
 
-  // Poll Mercado Pago every 5s while waiting for Pix QR Code payment confirmation
+  // Poll Mercado Pago every 5s and on window focus while waiting for Pix QR Code payment confirmation
   useEffect(() => {
     if (!pixCheckout || pixCheckout.approved) return;
-    const interval = window.setInterval(async () => {
+
+    let running = false;
+    const checkPixNow = async () => {
+      if (running) return;
+      running = true;
       try {
         const token = await getIdToken();
         const res = await fetch('/api/mercadopago/verify-pix-payment', {
@@ -257,9 +261,25 @@ export function SubscriptionSettingsTab({
         }
       } catch {
         // ignore background poll error
+      } finally {
+        running = false;
       }
-    }, 5000);
-    return () => window.clearInterval(interval);
+    };
+
+    const handleVisibility = () => {
+      if (window.document.visibilityState === 'visible') {
+        checkPixNow();
+      }
+    };
+
+    const interval = window.setInterval(checkPixNow, 5000);
+    window.addEventListener('focus', checkPixNow);
+    window.document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', checkPixNow);
+      window.document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [pixCheckout, company.id, getIdToken, onSubscriptionVerified, pick, subscriptions, confirmAndSyncSubscription]);
 
   const currentPlan = plans.find((p) => p.id === selectedPlanId) || plans[0];
@@ -372,6 +392,7 @@ export function SubscriptionSettingsTab({
               semiannual: currentPlan.discountSemiannual,
               annual: currentPlan.discountAnnual,
             },
+            couponCode: resolvedCoupon?.code,
             couponDiscountPercent,
             payerEmail: userEmail,
             payerName: company.name,
@@ -438,7 +459,7 @@ export function SubscriptionSettingsTab({
           })
         );
         if (data.status === 'authorized') {
-          await confirmAndSyncSubscription({
+          const syncRes = await confirmAndSyncSubscription({
             subscriptionId: subId,
             mpPreapprovalId: String(data.preapprovalId || ''),
             mpStatus: String(data.mpStatus || 'approved'),
@@ -447,6 +468,13 @@ export function SubscriptionSettingsTab({
             paidAt: data.paidAt,
             couponCode: resolvedCoupon?.code,
           });
+          if (!syncRes.ok) {
+            setSubError(
+              syncRes.permissionDenied
+                ? 'Pagamento Pix confirmado no Mercado Pago, mas as regras do Firestore ainda não foram publicadas no Firebase Console para gravar o status Ativa.'
+                : `Pagamento confirmado, mas falhou ao gravar no Firestore: ${syncRes.error || 'erro desconhecido'}`
+            );
+          }
           onSubscriptionVerified();
         }
         window.setTimeout(() => {
@@ -474,6 +502,7 @@ export function SubscriptionSettingsTab({
             semiannual: currentPlan.discountSemiannual,
             annual: currentPlan.discountAnnual,
           },
+          couponCode: resolvedCoupon?.code,
           couponDiscountPercent,
           payerEmail: userEmail,
         }),
@@ -1399,6 +1428,18 @@ export function SubscriptionSettingsTab({
                         if (appliedCoupon && val.trim() !== appliedCoupon.code) {
                           setAppliedCoupon(null);
                           setCouponFeedback(null);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleApplyCoupon();
+                        }
+                      }}
+                      onBlur={() => {
+                        const clean = couponCode.trim().toUpperCase();
+                        if (clean.length >= 3 && (!appliedCoupon || appliedCoupon.code !== clean) && !couponBusy) {
+                          handleApplyCoupon();
                         }
                       }}
                       placeholder="EX: BEMVINDO10"

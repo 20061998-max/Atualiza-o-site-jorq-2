@@ -958,6 +958,7 @@ export async function adminUpdateSubscriptionStatus(
 ): Promise<void> {
   const payload: Record<string, unknown> = {
     status,
+    mpStatus: status === 'authorized' ? 'authorized' : status,
     adminActivated: status === 'authorized',
     updatedAt: serverTimestamp(),
   };
